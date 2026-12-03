@@ -6,31 +6,29 @@ Vexo is an in-development Laravel backend for phone-number-based messaging. It p
 
 ## Project Status
 
-Vexo is a prototype and is **not production-ready**. Core account and chat endpoints exist, but message creation is not validated, delete-message currently has a runtime defect, generated conversation routes target missing controller methods, and the real-time client depends on a hard-coded user ID. Review the limitations below before exposing the API to users.
+Vexo is a prototype and is **not production-ready**. Core account and chat endpoints exist, and message creation is now validated and participant-checked, message deletion works, conversation routes are restricted to the actions the controller implements, and the broadcast path is queued with Reverb as the default broadcaster. Phone OTP verification was removed (it was never real) and is a roadmap item requiring an SMS provider. Review the limitations below before exposing the API to users.
 
 ### Implemented
 
 - Phone-based registration and login with Egyptian mobile-number normalization.
 - Sanctum personal access tokens and authenticated API routes.
-- Conversation listing, participant-scoped retrieval/deletion, message status updates when opening a conversation, and message creation/update logic.
-- A private broadcast event for newly sent messages, with channel authorization.
-- Login, OTP, and send-message rate limits.
+- Conversation listing (paginated), participant-scoped retrieval/deletion, message status lifecycle (`send` → `received` → `seen`), and validated, participant-checked message creation/update/deletion.
+- A private broadcast event for newly sent messages, dispatched after commit and queued via `ShouldBroadcast`, with channel authorization and Reverb as the default broadcaster.
+- Login, registration, and send-message rate limits.
 
 ### Partial or not implemented
 
-- OTP generation is not persisted, delivered, or verified.
-- Conversation resource routes include `store` and `update` actions that have no corresponding controller methods.
-- Message deletion reaches an invalid variable reference and does not complete successfully.
+- Phone OTP verification is not implemented: the previous fake OTP flow (generated and returned in the response, never stored, sent, or verified) was removed. Real verification is a roadmap item requiring an SMS provider.
 - Cashier tables and configuration are present, but no application billing flow is implemented.
-- The broadcast channel and client are wired, but the chat view uses a fixed user ID and the application default broadcaster is not set to Reverb by `.env.example`.
+- The chat view uses the authenticated user's ID, but the client still reads its bearer token from browser `localStorage` (prototype-only; see the note in `resources/js/echo.js`).
 
 ## Features
 
 - Public registration and login using phone numbers and passwords.
 - Authentication via Sanctum personal access tokens.
-- Conversation listing and participant-restricted conversation access.
-- Message sending, sender-only message update logic, and `send`/`received`/`seen` status values.
-- A private `chat.{receiver_id}` channel and `message.sent` broadcast event.
+- Conversation listing (paginated) and participant-restricted conversation access, with a paginated per-conversation message endpoint.
+- Validated message sending with participant authorization and duplicate-conversation protection, sender-only message update/deletion, and the `send`/`received`/`seen` status lifecycle.
+- A private `chat.{receiver_id}` channel and `message.sent` broadcast event, dispatched after commit through the queue.
 - A minimal authenticated `/api/v1/chat` Blade view.
 
 ## Technology Stack
@@ -38,11 +36,9 @@ Vexo is a prototype and is **not production-ready**. Core account and chat endpo
 - PHP `^8.3` (the project has been run with PHP 8.5).
 - Laravel `^13.17` (installed version verified as 13.32.0).
 - Laravel Sanctum `^4.0` for personal access tokens.
-- Laravel Reverb `^1.11` and Laravel Echo/Pusher JS packages for the configured broadcast path.
+- Laravel Reverb `^1.11` and Laravel Echo/Pusher JS packages for the configured broadcast path. Reverb is the default broadcaster (`.env.example` sets `BROADCAST_CONNECTION=reverb`); a queue worker must be running for delivery (`php artisan queue:work`).
 - Laravel Cashier `^16.8` for Stripe-related schema/configuration only.
-- Pest `^5.2` with PHPUnit.
-- Vite 8.
-- Database configuration is environment-driven. `.env.example` selects MySQL; the PHPUnit test configuration uses MySQL database `vexo-test`.
+- Pest `^5.2` with PHPUnit. The test suite runs on SQLite in-memory (`phpunit.xml`); no MySQL server is needed to run the tests.
 
 ## Architecture Overview
 
@@ -51,9 +47,9 @@ The application follows Laravel's standard HTTP structure:
 - `routes/api.php` defines `/api/v1` endpoints and groups protected operations behind `auth:sanctum`.
 - Authentication controllers use Form Requests and `PhoneNormalizeService`.
 - `ConversationController` and `MessageController` implement chat operations using Eloquent models.
-- `ConversationResource` shapes conversation responses.
+- `ConversationResource` and `MessageResource` shape conversation and message responses; conversation responses show the *other* party's name and phone.
 - Policies express participant/owner checks for conversations and messages.
-- `MessageSent` broadcasts synchronously to a private receiver channel. `SendMessage` exists as an empty listener and is not the broadcast implementation.
+- `MessageSent` broadcasts through the queue to a private receiver channel. The dead `SendMessage` listener was removed.
 - `routes/web.php` serves Laravel's welcome page at `/`; the application also registers Laravel's `/up` health route.
 
 ## Database Design
@@ -63,13 +59,13 @@ The migrations define these principal tables:
 | Table | Purpose and relevant fields |
 | --- | --- |
 | `users` | String primary key (UUID values are created at registration), nullable `name`, unique `phone`, password, remember token, timestamps. |
-| `conversations` | Auto-incrementing ID, `sender_id` and `receiver_id` foreign keys to users, timestamps. Deleting either user cascades to the conversation. |
-| `messages` | Auto-incrementing ID, sender/receiver user foreign keys, conversation foreign key, text body, status enum (`send`, `received`, `seen`, default `send`), timestamps. Parent deletion cascades. |
+| `conversations` | Auto-incrementing ID, `sender_id` and `receiver_id` foreign keys to users, timestamps. Deleting either user cascades to the conversation. A unique index on (`sender_id`, `receiver_id`) prevents exact duplicate pairs; the application also checks both directions before creating a conversation. |
+| `messages` | Auto-incrementing ID, sender/receiver user foreign keys, conversation foreign key, text body, status enum (`send`, `received`, `seen`, default `send`), timestamps. Parent deletion cascades. Status lifecycle: `send` → `received` (when the receiver opens the conversation list) → `seen` (when the receiver opens the conversation). |
 | `personal_access_tokens` | Sanctum token records with UUID morph columns, token hash, abilities, last-used and optional expiry metadata. |
 | `subscriptions`, `subscription_items` | Cashier/Stripe subscription metadata. No application subscription workflow is connected. |
 | `jobs`, `job_batches`, `failed_jobs`, `cache`, `sessions`, `password_reset_tokens` | Laravel infrastructure tables. |
 
-`User` has many conversations through `sender()` and `receiver()`, and messages through `senderMessages()` and `receiverMessages()`. `Conversation` belongs to a sender and receiver and has many messages. `Message` belongs to its sender, receiver, and conversation. There is no separate participant table or uniqueness constraint preventing duplicate conversations between the same users.
+`User` has many conversations through `sender()` and `receiver()`, and messages through `senderMessages()` and `receiverMessages()`. `Conversation` belongs to a sender and receiver and has many messages. `Message` belongs to its sender, receiver, and conversation. There is no separate participant table. Duplicate conversations between the same two users are prevented by `Conversation::findOrCreateBetween()` (checks both directions) plus a unique index on (`sender_id`, `receiver_id`).
 
 ## Authentication
 
@@ -81,10 +77,9 @@ Phone normalization removes non-digits, prefixes local numbers beginning with `0
 
 - Conversation listing queries conversations where the authenticated user is either sender or receiver.
 - Conversation retrieval and deletion are scoped to either conversation participant; the policy methods also allow either participant.
-- Opening a conversation changes messages addressed to the current user to `seen`.
-- Message update queries only messages sent by the current user and the policy checks `sender_id` again.
-- Message deletion also scopes its initial lookup to the sender, but the controller currently passes an invalid variable reference to `authorize()` and fails before deletion.
-- Message creation does not verify that a supplied `conversation_id` belongs to the authenticated user or matches the supplied receiver. This can permit writing into another conversation if its ID is known, and is a BOLA/data-integrity risk.
+- Opening a conversation changes messages addressed to the current user to `seen`. Listing conversations changes messages addressed to the current user from `send` to `received`.
+- Message update and deletion look the message up by ID and authorize through the policy (sender-only); a non-author receives `403`, a missing message `404`.
+- Message creation validates its inputs with a Form Request, verifies that a supplied `conversation_id` belongs to the authenticated user, derives the receiver from the conversation's participants (never from caller input alone), and reuses the existing conversation for a pair instead of creating duplicates. Creation and the broadcast run inside/after a database transaction.
 - The `UserPolicy` is defined but is not used by the current API controllers.
 
 ## API Documentation
@@ -100,20 +95,20 @@ All application API routes are under `/api/v1`, except Laravel's broadcast autho
 
 | Method | URL | Authentication | Behavior |
 | --- | --- | --- | --- |
-| `POST` | `/api/v1/register` | None | Validate and create an account; returns an OTP value but does not verify it. |
+| `POST` | `/api/v1/register` | None; 10 requests/minute | Validate and create an account. |
 | `POST` | `/api/v1/login` | None; 5 requests/minute | Authenticate by phone/password and return a bearer token. |
-| `POST` | `/api/v1/send-otp` | None; custom OTP limiter | Return a generated six-digit number directly; it is not stored or sent. |
 | `POST` | `/api/v1/logout` | Sanctum | Delete the current token. |
-| `GET` | `/api/v1/conversation` | Sanctum | List conversations involving the authenticated user. |
+| `GET` | `/api/v1/conversation` | Sanctum | List conversations involving the authenticated user (paginated, 15 per page). |
 | `GET` | `/api/v1/conversation/{conversation}` | Sanctum | Return a participant's conversation and mark messages addressed to them as seen. |
+| `GET` | `/api/v1/conversation/{conversation}/messages` | Sanctum | List the conversation's messages (paginated, 50 per page, newest first). |
 | `DELETE` | `/api/v1/conversation/{conversation}` | Sanctum | Delete a participant's conversation and its cascading messages. |
-| `POST` | `/api/v1/send-message` | Sanctum; 100 requests/minute | Create a message in the supplied conversation or create a new conversation. |
+| `POST` | `/api/v1/send-message` | Sanctum; 100 requests/minute | Validate and create a message in the supplied conversation, or find/create the conversation for the receiver. |
 | `PUT` | `/api/v1/update-message/{id}` | Sanctum; 100 requests/minute | Update a message authored by the current user. |
-| `DELETE` | `/api/v1/delete-message/{id}` | Sanctum; 100 requests/minute | Intended to delete a message authored by the current user; currently fails due to a controller defect. |
+| `DELETE` | `/api/v1/delete-message/{id}` | Sanctum; 100 requests/minute | Delete a message authored by the current user. |
 | `GET` | `/api/v1/chat` | Sanctum | Render the minimal chat Blade view. |
 | `GET\|POST\|HEAD` | `/api/broadcasting/auth` | Sanctum | Laravel's broadcast authorization endpoint for private channels. Echo uses `POST`. |
 
-`Route::apiResource('/conversation', ...)` also registers `POST /api/v1/conversation` and `PUT|PATCH /api/v1/conversation/{conversation}`. The controller does not define `store()` or `update()`, so these routes are registered but unsupported and should not be treated as functioning endpoints.
+`Route::apiResource('/conversation', ...)` is restricted to `only(['index', 'show', 'destroy'])`; there is no `POST /api/v1/conversation` or `PUT|PATCH /api/v1/conversation/{conversation}` route. Phone OTP verification was removed: there is no `/api/v1/send-otp` endpoint; see the roadmap note in Future Improvements.
 
 ### Endpoint Details and Examples
 
@@ -129,7 +124,7 @@ Request body:
 }
 ```
 
-`name` is optional, a string up to 50 characters. `phone` is required, normalized, unique, and must match the configured Egyptian mobile pattern. `password` is required and 8-20 characters. On success the endpoint returns `201` with `message`, `user`, and a generated integer `otp`. Duplicate normalized phone values fail the Form Request's `unique` validation with `422` before the controller's `409` branch can run; the active feature test verifies this validation response.
+`name` is optional, a string up to 50 characters. `phone` is required, normalized, unique, and must match the configured Egyptian mobile pattern. `password` is required and 8-20 characters. On success the endpoint returns `201` with `message` and `user`. Duplicate normalized phone values fail the Form Request's `unique` validation with `422`. Registration is limited to 10 requests per minute.
 
 #### `POST /api/v1/login`
 
@@ -142,11 +137,7 @@ Request body:
 }
 ```
 
-On success, `200` returns `access_token`, `token_type` (`Bearer`), and `user`. Invalid request fields return `422`. A valid registered phone with a wrong password returns a JSON `message`, but the controller does not set an error status and therefore responds with `200`. The route is limited to 5 requests per minute.
-
-#### `POST /api/v1/send-otp`
-
-No body fields are validated. The response is the generated six-digit number itself, not an envelope. The code neither persists nor verifies nor delivers the value. The custom limiter permits up to 3 requests per minute per supplied phone key and 5 per minute per IP; exceeding a limit returns `429`.
+On success, `200` returns `access_token`, `token_type` (`Bearer`), and `user`. Invalid request fields return `422`. A valid registered phone with a wrong password, or an unknown phone, returns `401`. The route is limited to 5 requests per minute.
 
 #### `POST /api/v1/logout`
 
@@ -162,11 +153,15 @@ An unauthenticated request is rejected with `401`.
 
 #### `GET /api/v1/conversation`
 
-Requires Sanctum authentication. Success returns a Laravel resource collection under the `data` key. Each item includes `conversation`, `sender_id`, `receiver_id`, `conversation_name`, `receiver_number`, and `messages`. Conversations are ordered newest first. The resource always uses the conversation's `receiver` for the displayed name and phone, including when the authenticated user is the receiver.
+Requires Sanctum authentication. Success returns a Laravel resource collection under the `data` key, paginated at 15 conversations per page. Each item includes `conversation`, `sender_id`, `receiver_id`, `conversation_name`, `other_party`, `receiver_number`, `messages_count`, and `latest_message`. `conversation_name` and `receiver_number` always describe the *other* party, including when the authenticated user is the receiver. Conversations are ordered newest first. Listing also marks messages addressed to the authenticated user from `send` to `received`.
 
 #### `GET /api/v1/conversation/{conversation}`
 
-Requires Sanctum authentication and participation in the conversation. Success returns one conversation resource under the `data` key with the fields above. Messages in that conversation whose `receiver_id` is the authenticated user and whose status is not already `seen` are updated to `seen`. Nonexistent or non-participant conversations return `404` due to the participant-scoped lookup.
+Requires Sanctum authentication and participation in the conversation. Success returns one conversation resource under the `data` key with the fields above. Messages in that conversation whose `receiver_id` is the authenticated user and whose status is `send` or `received` are updated to `seen`. Nonexistent or non-participant conversations return `404` due to the participant-scoped lookup.
+
+#### `GET /api/v1/conversation/{conversation}/messages`
+
+Requires Sanctum authentication and participation in the conversation. Success returns the conversation's messages as a paginated `MessageResource` collection (50 per page, newest first), with `meta` pagination data. Each message includes `id`, `sender_id`, `receiver_id`, `conversation_id`, `message`, `status`, and timestamps. A non-participant or nonexistent conversation returns `404`.
 
 #### `DELETE /api/v1/conversation/{conversation}`
 
@@ -174,7 +169,7 @@ Requires Sanctum authentication and participation. Success returns `200` with `{
 
 #### `POST /api/v1/send-message`
 
-Requires Sanctum authentication; limited to 100 requests per minute. The controller reads `conversation_id`, `receiver_phone`, and `message` directly from the request. These inputs have no Form Request or explicit validation. The response on the successful path is `200` with `message` (`message sent successfully`) and `model` (the created message). A `MessageSent` event is dispatched.
+Requires Sanctum authentication; limited to 100 requests per minute. Inputs are validated by the `StoreMessage` Form Request: `receiver_phone` is required, normalized, and must belong to a registered user; `message` is required, a string of 1-500 characters; `conversation_id` is optional and must reference an existing conversation. The response on the successful path is `201` with `message` (`message sent successfully`) and `data` (the created message resource). A `MessageSent` event is dispatched after the transaction commits.
 
 Example request for a new conversation (the receiver phone must already exist exactly as stored):
 
@@ -190,19 +185,20 @@ The successful response has this shape; IDs and timestamps depend on the inserte
 ```json
 {
   "message": "message sent successfully",
-  "model": {
+  "data": {
+    "id": 1,
     "sender_id": "<authenticated-user-id>",
     "receiver_id": "<receiver-user-id>",
     "conversation_id": 1,
     "message": "Hello",
-    "id": 1,
+    "status": "send",
     "created_at": "<timestamp>",
     "updated_at": "<timestamp>"
   }
 }
 ```
 
-The controller looks up the receiver by exact phone value. If a conversation ID resolves, it uses that conversation without checking the sender/receiver participants. If it does not resolve, it creates a conversation with the authenticated user and resolved receiver. Missing/unknown receiver data can therefore cause an exception rather than a controlled validation response. Ensure any test request uses a real registered receiver and valid message fields; no stable error contract is defined for invalid input.
+When `conversation_id` is supplied, the caller must be a participant of that conversation (otherwise `403`), and `receiver_phone` must be the conversation's other participant (otherwise `422`). When it is omitted, the existing conversation for the pair is reused, so repeated sends never create duplicate conversations. Sending a message to yourself returns `422`. Invalid input returns `422` with Laravel's validation errors; unauthenticated requests return `401`.
 
 #### `PUT /api/v1/update-message/{id}`
 
@@ -214,15 +210,15 @@ Requires Sanctum authentication and a message sent by the current user. Request 
 }
 ```
 
-The message must be a string of 1-500 characters. Success returns `200` with `message` (`Successfully updated`) and `content` containing the updated message. Invalid body data is rejected with `422`; a missing or non-owned message is not found through the sender-scoped query (`404`).
+The message must be a string of 1-500 characters. Success returns `200` with `message` (`Successfully updated`) and `data` containing the updated message resource. Invalid body data is rejected with `422`; a message sent by someone else is rejected with `403`; a missing message returns `404`.
 
 #### `DELETE /api/v1/delete-message/{id}`
 
-Requires Sanctum authentication and initially looks up only a message sent by the current user. The controller then calls authorization with `$$message` instead of `$message`, which is an invalid reference; deletion does not reach the delete call. No successful response should be relied upon until this is corrected. A missing or non-owned message is returned as `404` by the scoped lookup.
+Requires Sanctum authentication and a message sent by the current user. Success returns `200` with `{"message":"successful deleted"}`. A message sent by someone else is rejected with `403`; a missing message returns `404`.
 
 #### `GET /api/v1/chat`
 
-Requires Sanctum authentication and returns an HTML Blade view rather than a JSON API response. The view contains a fixed chat user ID and renders an incoming event's message text; it is a development stub, not a multi-user chat interface.
+Requires Sanctum authentication and returns an HTML Blade view rather than a JSON API response. The view uses the authenticated user's ID and renders an incoming event's message text; it is a development stub, not a multi-user chat interface.
 
 #### `GET|POST|HEAD /api/broadcasting/auth`
 
@@ -233,10 +229,10 @@ Laravel's broadcast authorization route is registered with `api` and `auth:sanct
 - Unauthenticated protected-route requests: `401`.
 - Form Request validation errors: Laravel `422` response.
 - Scoped model lookup misses: `404`.
-- Policy denials: Laravel authorization response, normally `403` when a lookup has already succeeded.
+- Policy denials: Laravel authorization response, normally `403`.
 - Configured rate-limit responses: `429`.
-- Wrong password after valid login validation currently returns a message with `200`, not an authentication error status.
-- Unvalidated message creation and the message deletion defect can raise server exceptions. Error responses are not normalized into a custom application format.
+- Wrong password or unknown phone on login: `401`.
+- Error responses are not normalized into a custom application format.
 
 ## Installation and Setup
 
@@ -254,7 +250,7 @@ Set the database connection and credentials in `.env`, then run migrations:
 php artisan migrate
 ```
 
-`.env.example` selects MySQL, while its host, port, database, username, and password entries are commented out. Configure valid MySQL connection details in `.env` before migrating. The committed `DatabaseSeeder` should not be assumed to work: its user factory omits the required `phone` column and provides `email`, which is not a users-table column or fillable model attribute.
+`.env.example` selects MySQL, while its host, port, database, username, and password entries are commented out. Configure valid MySQL connection details in `.env` before migrating. The seeder creates one demo user (`Test User`, phone `+201012345678`, password `password` via the factory default); run it with `php artisan db:seed`.
 
 For frontend assets:
 
@@ -265,9 +261,9 @@ npm run build
 
 ## Environment Configuration
 
-Configure at least `APP_KEY`, `APP_URL`, `DB_CONNECTION`, and the database-specific settings (`DB_DATABASE`, plus host/port/username/password for network databases). Do not commit secrets.
+Configure at least `APP_KEY`, `APP_URL`, `DB_CONNECTION`, and the database-specific settings (`DB_DATABASE`, plus host/port/username/password for network databases). Do not commit secrets. A previously committed `.env.testing` file that contained a real MySQL password was removed from tracking; **rotate that password and rewrite git history** (see the repository history note in Known Limitations) before treating the repository as clean.
 
-The scaffold `.env.example` sets `BROADCAST_CONNECTION=log`. For Reverb, configure `BROADCAST_CONNECTION=reverb`, the `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` values, and the corresponding `VITE_REVERB_*` client values used in `resources/js/echo.js`. The client reads a bearer token from browser `localStorage` under `access_token`.
+The scaffold `.env.example` sets `BROADCAST_CONNECTION=reverb` with example `REVERB_*` values and the corresponding `VITE_REVERB_*` client values used in `resources/js/echo.js`. Set real values in `.env` before running Reverb. The client reads a bearer token from browser `localStorage` under `access_token` — prototype-only; see the note in `resources/js/echo.js`.
 
 ## Database Migration and Seeding
 
@@ -277,7 +273,11 @@ Apply schema changes with:
 php artisan migrate
 ```
 
-The repository includes `DatabaseSeeder` and `UserFactory`, but their current attributes do not satisfy the non-null `users.phone` requirement. Seeding has not been run as part of this documentation update; repair the seed data before relying on `php artisan db:seed`.
+The repository includes `DatabaseSeeder` and `UserFactory`, which now generate valid users (UUID id, Egyptian mobile phone, hashed password). Seed with:
+
+```sh
+php artisan db:seed
+```
 
 ## Running the Application
 
@@ -291,7 +291,11 @@ The API base path is `/api/v1`. When using the browser chat stub, build the Vite
 php artisan reverb:start
 ```
 
-The broadcast client and Blade view are prototype code with a hard-coded user ID; this does not constitute a complete chat client setup.
+The broadcast client and Blade view are prototype code; the client reads its bearer token from `localStorage` (see the note in `resources/js/echo.js`). This does not constitute a complete chat client setup. To receive broadcasts, run a queue worker alongside Reverb:
+
+```sh
+php artisan queue:work
+```
 
 ## Running Tests
 
@@ -301,29 +305,39 @@ Run the suite with:
 php artisan test
 ```
 
-Verified in this repository on 2026-09-28: **5 tests passed, 0 failed, 0 skipped, 14 assertions**. Active tests cover normalized-phone login, duplicate registration returning `422` validation, authenticated conversation listing, rejecting unauthenticated logout, and a trivial unit example. The duplicate-registration test no longer expects the controller's `409` branch because Form Request uniqueness validation runs first. Test configuration in `phpunit.xml` sets MySQL database `vexo-test`; the database must be available to run the suite in another environment.
-
-Coverage does not currently exercise message creation/deletion, resource authorization boundaries, invalid inputs, OTP behavior, or broadcast delivery.
+The suite runs on SQLite in-memory (configured in `phpunit.xml`), so no MySQL server is needed. Tests cover registration (including the removed OTP flow and throttling), login success/failure status codes, message send/update/delete (happy path, validation, non-participant and non-author authorization), conversation listing (pagination, received marking, other-party naming), conversation show/delete, the paginated message endpoint, and broadcast channel authorization. Run `php artisan migrate` first when running against a real database (the unique conversation-pair index is a new migration).
 
 ## Known Limitations
 
 - The API is a prototype and has not received a production security or operational readiness review.
-- Registration validates uniqueness before the controller's duplicate-account `409` branch, so duplicates produce `422`.
-- Wrong-password login responses use HTTP `200`.
-- The OTP is exposed in the response and has no persistence, delivery, expiry, or verification flow.
-- `send-message` has no explicit input validation and does not ensure a supplied conversation belongs to the caller or receiver.
-- Message delete fails due to the invalid `$$message` reference.
-- `apiResource` exposes conversation store/update routes whose controller actions do not exist.
-- Conversation resources access messages without eager loading them in the index path, causing an additional query per conversation; the list is also unpaginated.
-- The conversation resource labels the receiver as the conversation name even for the receiver's own view.
-- The chat page uses a fixed user ID; event reception and deployment configuration are not a production-ready client workflow.
-- The seeder/factory do not provide the required phone field.
-- No account recovery, OTP verification, conversation/message pagination, or message-history/audit model is implemented.
+- **Credential history:** a MySQL password was previously committed in `.env.testing` and the file has been removed from tracking, but the password remains in git history until history is rewritten. Rotate the password in MySQL, then rewrite history (see below) and force-push. Until then, treat the old password as compromised.
+- Phone OTP verification is not implemented; it is a roadmap item requiring an SMS provider.
+- The chat client reads its bearer token from browser `localStorage` (prototype-only; a production client must not persist tokens there).
+- No account recovery, message-history/audit model, or soft deletes are implemented.
 - Cashier/Stripe database and configuration support exists without subscription or checkout application flows.
+- The `users.email_verified_at` column remains in the schema as unused scaffolding.
+
+### Rotating the committed password and rewriting history
+
+```sh
+# 1. Rotate the MySQL password first (replace NEW_STRONG_PASSWORD):
+mysql -u root -p -e "ALTER USER 'mohamed'@'127.0.0.1' IDENTIFIED BY 'NEW_STRONG_PASSWORD'; FLUSH PRIVILEGES;"
+
+# 2. Rewrite history so the old password no longer appears in any commit:
+pip install git-filter-repo
+git clone --mirror https://github.com/mohamedragabdev/vexo.git vexo-mirror.git
+cd vexo-mirror.git
+git filter-repo --replace-text <(printf '%s==>***ROTATED***\n' '<old-password-from-.env.testing>') --force
+git remote add origin https://github.com/mohamedragabdev/vexo.git
+git push --force --all
+git push --force --tags
+```
+
+Replace `<old-password-from-.env.testing>` with the password value that was committed (do not paste it into chat or any shared document). After the force-push, everyone working on the repository must re-clone it; old clones still contain the password.
 
 ## Future Improvements
 
-Potential next steps, not currently implemented, include correcting route/controller mismatches, adding validated and participant-safe message creation, fixing message deletion, using consistent status codes for authentication failures, persisting and verifying OTPs, adding pagination and broadcast integration tests, replacing the hard-coded chat identity, and implementing account recovery or billing flows only if required.
+Potential next steps, not currently implemented, include implementing phone OTP verification with an SMS provider (stored hashed codes, expiry, attempt limits), implementing account recovery or billing flows only if required, adding soft deletes and a message-history/audit model, and adding a production chat client that does not store tokens in `localStorage`.
 
 ## Contributing
 

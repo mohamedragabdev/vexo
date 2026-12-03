@@ -3,10 +3,7 @@
 use App\Models\Conversation;
 use App\Models\Message;
 use App\Models\User;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
-
-uses(RefreshDatabase::class);
 
 test('registered_user_can_login_with_normalized_phone', function () {
     User::create([

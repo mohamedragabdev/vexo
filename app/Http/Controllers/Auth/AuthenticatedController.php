@@ -24,7 +24,7 @@ class AuthenticatedController extends Controller
         }
         return response()->json([
             'message' => 'الرقم الذي ادخلته غير صحيح برجاء المحاولة مرة اخري '
-        ]);
+        ], 401);
     }
     public function logout(Request $request)
     {

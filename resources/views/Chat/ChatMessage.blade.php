@@ -14,7 +14,7 @@
     </div>
 
 <script>
-    window.chatUserId ='4af154f6-e1f1-4e7a-8a28-62272966c1fa';
+    window.chatUserId = '{{ auth()->id() }}';
 </script>
 
 @vite(['resources/js/app.js'])

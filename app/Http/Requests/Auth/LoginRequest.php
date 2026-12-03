@@ -41,7 +41,6 @@ class LoginRequest extends FormRequest
               'phone' => [
                 'required',
                 'string',
-                'exists:users,phone',
                 'regex:/^\+20(10|11|12|15)[0-9]{8}$/',
             ],
             'password'=>'required|string'
